@@ -3,9 +3,10 @@ from mcp.server.fastmcp import FastMCP, Context
 import socket
 import json
 import logging
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Dict, Any, List, Union
+from typing import AsyncIterator, Dict, Any, List, Union, Optional
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, 
@@ -16,7 +17,7 @@ logger = logging.getLogger("AbletonMCPServer")
 class AbletonConnection:
     host: str
     port: int
-    sock: socket.socket = None
+    sock: Optional[socket.socket] = field(default=None)
     
     def connect(self) -> bool:
         """Connect to the Ableton Remote Script socket server"""
@@ -117,7 +118,6 @@ class AbletonConnection:
             
             # For state-modifying commands, add a small delay to give Ableton time to process
             if is_modifying_command:
-                import time
                 time.sleep(0.1)  # 100ms delay
             
             # Set timeout based on command type
@@ -138,7 +138,6 @@ class AbletonConnection:
             
             # For state-modifying commands, add another small delay after receiving response
             if is_modifying_command:
-                import time
                 time.sleep(0.1)  # 100ms delay
             
             return response.get("result", {})
@@ -196,22 +195,24 @@ _ableton_connection = None
 def get_ableton_connection():
     """Get or create a persistent Ableton connection"""
     global _ableton_connection
-    
-    if _ableton_connection is not None:
+
+    if _ableton_connection is not None and _ableton_connection.sock is not None:
         try:
-            # Test the connection with a simple ping
-            # We'll try to send an empty message, which should fail if the connection is dead
-            # but won't affect Ableton if it's alive
+            # Test the connection by checking if socket is still connected
+            # Use SO_ERROR to check for pending errors without sending data
             _ableton_connection.sock.settimeout(1.0)
-            _ableton_connection.sock.sendall(b'')
-            return _ableton_connection
+            error = _ableton_connection.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            if error == 0:
+                return _ableton_connection
+            else:
+                logger.warning(f"Socket has error: {error}")
         except Exception as e:
             logger.warning(f"Existing connection is no longer valid: {str(e)}")
-            try:
-                _ableton_connection.disconnect()
-            except:
-                pass
-            _ableton_connection = None
+        try:
+            _ableton_connection.disconnect()
+        except Exception:
+            pass
+        _ableton_connection = None
     
     # Connection doesn't exist or is invalid, create a new one
     if _ableton_connection is None:
@@ -245,7 +246,6 @@ def get_ableton_connection():
             
             # Wait before trying again, but only if we have more attempts left
             if attempt < max_attempts:
-                import time
                 time.sleep(1.0)
         
         # If we get here, all connection attempts failed
@@ -273,11 +273,14 @@ def get_session_info(ctx: Context) -> str:
 def get_track_info(ctx: Context, track_index: int) -> str:
     """
     Get detailed information about a specific track in Ableton.
-    
+
     Parameters:
-    - track_index: The index of the track to get information about
+    - track_index: The index of the track to get information about (must be >= 0)
     """
     try:
+        if track_index < 0:
+            return f"Error: track_index must be >= 0, got {track_index}"
+
         ableton = get_ableton_connection()
         result = ableton.send_command("get_track_info", {"track_index": track_index})
         return json.dumps(result, indent=2)
@@ -306,12 +309,17 @@ def create_midi_track(ctx: Context, index: int = -1) -> str:
 def set_track_name(ctx: Context, track_index: int, name: str) -> str:
     """
     Set the name of a track.
-    
+
     Parameters:
-    - track_index: The index of the track to rename
+    - track_index: The index of the track to rename (must be >= 0)
     - name: The new name for the track
     """
     try:
+        if track_index < 0:
+            return f"Error: track_index must be >= 0, got {track_index}"
+        if not name:
+            return "Error: name cannot be empty"
+
         ableton = get_ableton_connection()
         result = ableton.send_command("set_track_name", {"track_index": track_index, "name": name})
         return f"Renamed track to: {result.get('name', name)}"
@@ -323,17 +331,25 @@ def set_track_name(ctx: Context, track_index: int, name: str) -> str:
 def create_clip(ctx: Context, track_index: int, clip_index: int, length: float = 4.0) -> str:
     """
     Create a new MIDI clip in the specified track and clip slot.
-    
+
     Parameters:
-    - track_index: The index of the track to create the clip in
-    - clip_index: The index of the clip slot to create the clip in
-    - length: The length of the clip in beats (default: 4.0)
+    - track_index: The index of the track to create the clip in (must be >= 0)
+    - clip_index: The index of the clip slot to create the clip in (must be >= 0)
+    - length: The length of the clip in beats (default: 4.0, must be > 0)
     """
     try:
+        # Validate inputs
+        if track_index < 0:
+            return f"Error: track_index must be >= 0, got {track_index}"
+        if clip_index < 0:
+            return f"Error: clip_index must be >= 0, got {clip_index}"
+        if length <= 0:
+            return f"Error: length must be > 0, got {length}"
+
         ableton = get_ableton_connection()
-        result = ableton.send_command("create_clip", {
-            "track_index": track_index, 
-            "clip_index": clip_index, 
+        ableton.send_command("create_clip", {
+            "track_index": track_index,
+            "clip_index": clip_index,
             "length": length
         })
         return f"Created new clip at track {track_index}, slot {clip_index} with length {length} beats"
@@ -343,22 +359,37 @@ def create_clip(ctx: Context, track_index: int, clip_index: int, length: float =
 
 @mcp.tool()
 def add_notes_to_clip(
-    ctx: Context, 
-    track_index: int, 
-    clip_index: int, 
+    ctx: Context,
+    track_index: int,
+    clip_index: int,
     notes: List[Dict[str, Union[int, float, bool]]]
 ) -> str:
     """
     Add MIDI notes to a clip.
-    
+
     Parameters:
-    - track_index: The index of the track containing the clip
-    - clip_index: The index of the clip slot containing the clip
-    - notes: List of note dictionaries, each with pitch, start_time, duration, velocity, and mute
+    - track_index: The index of the track containing the clip (must be >= 0)
+    - clip_index: The index of the clip slot containing the clip (must be >= 0)
+    - notes: List of note dictionaries, each with pitch (0-127), start_time, duration, velocity (0-127), and mute
     """
     try:
+        # Validate indices
+        if track_index < 0:
+            return f"Error: track_index must be >= 0, got {track_index}"
+        if clip_index < 0:
+            return f"Error: clip_index must be >= 0, got {clip_index}"
+
+        # Validate notes
+        for i, note in enumerate(notes):
+            pitch = note.get("pitch", 60)
+            velocity = note.get("velocity", 100)
+            if not 0 <= pitch <= 127:
+                return f"Error: Note {i} has invalid pitch {pitch}, must be 0-127"
+            if not 0 <= velocity <= 127:
+                return f"Error: Note {i} has invalid velocity {velocity}, must be 0-127"
+
         ableton = get_ableton_connection()
-        result = ableton.send_command("add_notes_to_clip", {
+        ableton.send_command("add_notes_to_clip", {
             "track_index": track_index,
             "clip_index": clip_index,
             "notes": notes
@@ -372,15 +403,22 @@ def add_notes_to_clip(
 def set_clip_name(ctx: Context, track_index: int, clip_index: int, name: str) -> str:
     """
     Set the name of a clip.
-    
+
     Parameters:
-    - track_index: The index of the track containing the clip
-    - clip_index: The index of the clip slot containing the clip
+    - track_index: The index of the track containing the clip (must be >= 0)
+    - clip_index: The index of the clip slot containing the clip (must be >= 0)
     - name: The new name for the clip
     """
     try:
+        if track_index < 0:
+            return f"Error: track_index must be >= 0, got {track_index}"
+        if clip_index < 0:
+            return f"Error: clip_index must be >= 0, got {clip_index}"
+        if not name:
+            return "Error: name cannot be empty"
+
         ableton = get_ableton_connection()
-        result = ableton.send_command("set_clip_name", {
+        ableton.send_command("set_clip_name", {
             "track_index": track_index,
             "clip_index": clip_index,
             "name": name
@@ -394,13 +432,17 @@ def set_clip_name(ctx: Context, track_index: int, clip_index: int, name: str) ->
 def set_tempo(ctx: Context, tempo: float) -> str:
     """
     Set the tempo of the Ableton session.
-    
+
     Parameters:
-    - tempo: The new tempo in BPM
+    - tempo: The new tempo in BPM (valid range: 20.0 to 999.0)
     """
     try:
+        # Validate tempo range (Ableton Live's valid BPM range)
+        if not 20.0 <= tempo <= 999.0:
+            return f"Error: Tempo must be between 20.0 and 999.0 BPM, got {tempo}"
+
         ableton = get_ableton_connection()
-        result = ableton.send_command("set_tempo", {"tempo": tempo})
+        ableton.send_command("set_tempo", {"tempo": tempo})
         return f"Set tempo to {tempo} BPM"
     except Exception as e:
         logger.error(f"Error setting tempo: {str(e)}")
@@ -411,18 +453,23 @@ def set_tempo(ctx: Context, tempo: float) -> str:
 def load_instrument_or_effect(ctx: Context, track_index: int, uri: str) -> str:
     """
     Load an instrument or effect onto a track using its URI.
-    
+
     Parameters:
-    - track_index: The index of the track to load the instrument on
+    - track_index: The index of the track to load the instrument on (must be >= 0)
     - uri: The URI of the instrument or effect to load (e.g., 'query:Synths#Instrument%20Rack:Bass:FileId_5116')
     """
     try:
+        if track_index < 0:
+            return f"Error: track_index must be >= 0, got {track_index}"
+        if not uri:
+            return "Error: uri cannot be empty"
+
         ableton = get_ableton_connection()
         result = ableton.send_command("load_browser_item", {
             "track_index": track_index,
             "item_uri": uri
         })
-        
+
         # Check if the instrument was loaded successfully
         if result.get("loaded", False):
             new_devices = result.get("new_devices", [])
@@ -441,14 +488,19 @@ def load_instrument_or_effect(ctx: Context, track_index: int, uri: str) -> str:
 def fire_clip(ctx: Context, track_index: int, clip_index: int) -> str:
     """
     Start playing a clip.
-    
+
     Parameters:
-    - track_index: The index of the track containing the clip
-    - clip_index: The index of the clip slot containing the clip
+    - track_index: The index of the track containing the clip (must be >= 0)
+    - clip_index: The index of the clip slot containing the clip (must be >= 0)
     """
     try:
+        if track_index < 0:
+            return f"Error: track_index must be >= 0, got {track_index}"
+        if clip_index < 0:
+            return f"Error: clip_index must be >= 0, got {clip_index}"
+
         ableton = get_ableton_connection()
-        result = ableton.send_command("fire_clip", {
+        ableton.send_command("fire_clip", {
             "track_index": track_index,
             "clip_index": clip_index
         })
@@ -461,14 +513,19 @@ def fire_clip(ctx: Context, track_index: int, clip_index: int) -> str:
 def stop_clip(ctx: Context, track_index: int, clip_index: int) -> str:
     """
     Stop playing a clip.
-    
+
     Parameters:
-    - track_index: The index of the track containing the clip
-    - clip_index: The index of the clip slot containing the clip
+    - track_index: The index of the track containing the clip (must be >= 0)
+    - clip_index: The index of the clip slot containing the clip (must be >= 0)
     """
     try:
+        if track_index < 0:
+            return f"Error: track_index must be >= 0, got {track_index}"
+        if clip_index < 0:
+            return f"Error: clip_index must be >= 0, got {clip_index}"
+
         ableton = get_ableton_connection()
-        result = ableton.send_command("stop_clip", {
+        ableton.send_command("stop_clip", {
             "track_index": track_index,
             "clip_index": clip_index
         })
@@ -482,7 +539,7 @@ def start_playback(ctx: Context) -> str:
     """Start playing the Ableton session."""
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("start_playback")
+        ableton.send_command("start_playback")
         return "Started playback"
     except Exception as e:
         logger.error(f"Error starting playback: {str(e)}")
@@ -493,7 +550,7 @@ def stop_playback(ctx: Context) -> str:
     """Stop playing the Ableton session."""
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("stop_playback")
+        ableton.send_command("stop_playback")
         return "Stopped playback"
     except Exception as e:
         logger.error(f"Error stopping playback: {str(e)}")
@@ -607,13 +664,20 @@ def get_browser_items_at_path(ctx: Context, path: str) -> str:
 def load_drum_kit(ctx: Context, track_index: int, rack_uri: str, kit_path: str) -> str:
     """
     Load a drum rack and then load a specific drum kit into it.
-    
+
     Parameters:
-    - track_index: The index of the track to load on
+    - track_index: The index of the track to load on (must be >= 0)
     - rack_uri: The URI of the drum rack to load (e.g., 'Drums/Drum Rack')
     - kit_path: Path to the drum kit inside the browser (e.g., 'drums/acoustic/kit1')
     """
     try:
+        if track_index < 0:
+            return f"Error: track_index must be >= 0, got {track_index}"
+        if not rack_uri:
+            return "Error: rack_uri cannot be empty"
+        if not kit_path:
+            return "Error: kit_path cannot be empty"
+
         ableton = get_ableton_connection()
         
         # Step 1: Load the drum rack
